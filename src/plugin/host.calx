@@ -15,7 +15,7 @@ import command.reader.{Reader}
 import java.uuid.{Uuid as ProfileId}
 import math.mth.{floor, wrap_degrees}
 import nbt.tag.{Accounter, MAX_DEPTH, Tag, read_any}
-import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
+import plugin.abi_v1.{EVENT_BLOCK_BREAK, EVENT_CONTAINER_OPEN, EVENT_ENTITY_DEATH, EVENT_PLAYER_RESPAWN, EVENT_PLAYER_TRANSFER, event_field}
 import plugin.abi_v1.{CAP_CONSOLE, EVENT_COMMAND_PREPROCESS, EVENT_PLAYER_TELEPORT, STATUS_MISSING_CAPABILITY}
 import plugin.abi_v1.{Abilities, EntitySnapshot, HANDLE_PLAYER, Merchant, SCOPE_REGION, STATUS_BAD_LAYOUT, STATUS_OUT_OF_REGION, valid_game_mode}
 import plugin.abi_v1.{ABI_VERSION, AbiHandle, CALL_KIND_CONFIG_TASK, CALL_KIND_PACKET, CtxToken, FN_LOG, HANDLE_CONNECTION, HANDLE_SUBSCRIPTION, HostV1, Invocation, Memory, PRIORITY_OBSERVE, PROTOCOL_STATE_HANDSHAKE, REGISTRY_BLOCK, SCOPE_GLOBAL, SCOPE_NET, STATUS_BAD_ARGUMENT, STATUS_BAD_HANDLE, STATUS_BUDGET_EXCEEDED, STATUS_CONFLICT, STATUS_DENIED, STATUS_NOT_FOUND, STATUS_OK, STATUS_STALE_CONTEXT, STATUS_STALE_HANDLE, STATUS_UNSUPPORTED, STATUS_WRONG_PHASE, check_call, dispatch, event_info, fn_info, status_name}
@@ -491,6 +491,9 @@ pub enum PlayerChange {
     Heal(u64, f32)
     // Experience points, as `/xp add <player> <points> points` gives them.
     Experience(u64, i32)
+    Damage(u64, String, f32)
+    AddEffect(u64, String, i32, i32, u32)
+    RemoveEffect(u64, String)
     // Where to, as `/tp` takes them, into another world too.
     Teleport(u64, Location)
     Handoff(u64, Location)
@@ -612,6 +615,15 @@ pub struct SpawnOrder {
     pub parts: List<(i32, i64)>
 }
 
+pub enum EntityOp {
+    Remove(u64, u64)
+    Teleport(u64, u64, Location)
+    Damage(u64, u64, String, f32)
+    Heal(u64, u64, f32)
+    AddEffect(u64, u64, String, i32, i32, u32)
+    RemoveEffect(u64, u64, String)
+}
+
 pub enum AuthDecision {
     Accept(GameProfile)
     Refuse(Component)
@@ -661,6 +673,7 @@ pub struct Effects {
     /// service made it: where among `players` it came, its plugin's load-order slot, the change.
     pub service_players: List<(usize, usize, PlayerChange)> = []
     pub inventory: List<InventoryChange> = []
+    pub container_inventory: List<(u32, Tag?)> = []
     pub invalidate: bool = false
     pub cancelled: bool? = none
     // One checked event snapshot for the whole invocation, including same-priority handlers.
@@ -682,6 +695,7 @@ pub struct Effects {
     pub orders: List<MobOrder> = List<MobOrder>()
     /// The entities the call spawned, in call order (CAL-1592).
     pub spawns: List<SpawnOrder> = List<SpawnOrder>()
+    pub entity_ops: List<EntityOp> = List<EntityOp>()
     /// The IDs and seeds lent to the call as its last spawn left them, none where it spawned
     /// nothing (CAL-1592).
     pub draws: EntityDraws? = none
@@ -1621,6 +1635,7 @@ fn absorb(into: mut Effects, from: Routed) {
     into.inventory.extend(from.effects.inventory)
     into.posts.extend(from.effects.posts)
     into.blocks.extend(from.effects.blocks)
+    into.entity_ops.extend(from.effects.entity_ops)
     if from.effects.invalidate { into.invalidate = true }
     for o in from.effects.orders { queue_order(mut into.orders, o.copy()) }
 }
@@ -1899,6 +1914,33 @@ impl CoreHost {
         if let current = mut s.value.bindings { current.project_player(change) }
         e.value.players.push(change)
         return leave(s, e, STATUS_OK)
+    }
+
+    fn queue_entity_op(self, op: own EntityOp, bytes: usize) -> i32 {
+        let (mob, _) = self.mob_phase()
+        if mob { return STATUS_WRONG_PHASE }
+        var s = unsafe { state_at(self.state) }
+        if not s.value.reserve(bytes) { return exhausted(s) }
+        var e = s.value.changes()
+        e.value.entity_ops.push(op)
+        return leave(s, e, STATUS_OK)
+    }
+
+    fn player_of_entity(self, entity: AbiHandle) -> u64? {
+        let online = self.directory() else return none
+        for p in online.value {
+            if p.snapshot.entity != 0 and p.snapshot.entity == entity.raw {
+                return some(p.info.player)
+            }
+        }
+        return none
+    }
+
+    fn region_world_of(self) -> u64 {
+        let s = unsafe { state_at(self.state) }
+        let rw = if let b = s.value.bindings { b.region_world } else { 0u64 }
+        unsafe { _ = s.into_ptr() }
+        return rw
     }
 
     fn queue_fx(self, player: AbiHandle?, world: AbiHandle, at: Vec3, effect: own PacketFx, bytes: usize) -> i32 {
@@ -2829,7 +2871,30 @@ impl HostV1 for CoreHost {
     }
 
     fn inventory_set(mut self, ctx: CtxToken, inventory: AbiHandle, slot: u32, item: List<u8>) -> i32 {
-        if self.inventory_snapshot(inventory) != none { return STATUS_DENIED }
+        if let slots = self.inventory_snapshot(inventory) {
+            var s = unsafe { state_at(self.state) }
+            let is_open = if let b = s.value.bindings {
+                if let ev = b.event { ev.event == EVENT_CONTAINER_OPEN } else { false }
+            } else { false }
+            if not is_open {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_DENIED
+            }
+            if usize(slot) >= slots.value.len() {
+                unsafe { _ = s.into_ptr() }
+                return STATUS_BAD_ARGUMENT
+            }
+            let codecs = if let b = s.value.bindings { b.items.copy() } else { none }
+            let (read, stack) = read_stack(item, codecs)
+            if read != STATUS_OK {
+                unsafe { _ = s.into_ptr() }
+                return read
+            }
+            if not s.value.reserve(item.len()) { return exhausted(s) }
+            var e = s.value.changes()
+            e.value.container_inventory.push((slot, stack))
+            return leave(s, e, STATUS_OK)
+        }
         let player = match self.inventory_player(inventory) { ok(p) => p, err(e) => return e }
         if slot >= PLAYER_SLOTS { return STATUS_BAD_ARGUMENT }
         var s = unsafe { state_at(self.state) }
@@ -3575,6 +3640,30 @@ impl HostV1 for CoreHost {
         return leave(s, e, STATUS_OK)
     }
 
+    fn entity_remove(mut self, ctx: CtxToken, entity: AbiHandle) -> i32 {
+        if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        if self.mob_call() != none { return STATUS_WRONG_PHASE }
+        if self.player_of_entity(entity) != none { return STATUS_DENIED }
+        if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+        let rw = self.region_world_of()
+        if rw == 0 { return STATUS_WRONG_PHASE }
+        return self.queue_entity_op(EntityOp.Remove(rw, entity.raw), 0)
+    }
+
+    fn entity_teleport(mut self, ctx: CtxToken, entity: AbiHandle, to: Location) -> i32 {
+        if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+        if self.mob_call() != none { return STATUS_WRONG_PHASE }
+        if let p_raw = self.player_of_entity(entity) {
+            return self.player_teleport(ctx, AbiHandle { raw: p_raw }, to)
+        }
+        if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+        let worlds = self.worlds() else return STATUS_WRONG_PHASE
+        if world_slot(worlds.value, AbiHandle { raw: to.world }) == none { return STATUS_BAD_HANDLE }
+        let rw = self.region_world_of()
+        if rw == 0 { return STATUS_WRONG_PHASE }
+        return self.queue_entity_op(EntityOp.Teleport(rw, entity.raw, to), 0)
+    }
+
     // Only `mob_ai` calls read a box, its players first and then its mobs (CAL-1568).
     fn entities_in_box(mut self, ctx: CtxToken, world: AbiHandle, box: BlockBox, out: mut List<EntitySnapshot>) -> i32 {
         let (call, region, region_world) = self.mob_call() else return STATUS_UNSUPPORTED
@@ -3781,20 +3870,46 @@ impl HostV1 for CoreHost {
     // (CAL-1799); not a plugin goal's `goal` op, in the middle of its mob's turn (CAL-1853).
     fn entity_damage(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32, source: AbiHandle, attacker: AbiHandle) -> i32 {
         if self.goal_op() { return STATUS_WRONG_PHASE }
-        var by: i32? = none
-        if not attacker.is_null() {
-            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
-        }
         let name = self.entry_name(source, REGISTRY_DAMAGE_TYPE)
         let valid = name != none and amount.is_finite() and amount >= 0.0f32
         let named = name ?? String()
         let extra = named.len()
+        if self.mob_call() == none {
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if not valid { return STATUS_BAD_ARGUMENT }
+            if let p_raw = self.player_of_entity(entity) {
+                let h = AbiHandle { raw: p_raw }
+                if let err(e) = self.local_player(h, true) { return e }
+                return self.queue_player(PlayerChange.Damage(p_raw, named, amount), extra, some(h))
+            }
+            if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+            let rw = self.region_world_of()
+            if rw == 0 { return STATUS_WRONG_PHASE }
+            return self.queue_entity_op(EntityOp.Damage(rw, entity.raw, named, amount), extra)
+        }
+        var by: i32? = none
+        if not attacker.is_null() {
+            by = some(match self.order_entity(entity, attacker, STATUS_UNSUPPORTED, true, true) { ok(v) => v, err(e) => return e })
+        }
         return self.order(entity, MobOrder.Hurt(named, amount, by), valid, STATUS_UNSUPPORTED, extra)
     }
 
     fn entity_heal(mut self, ctx: CtxToken, entity: AbiHandle, amount: f32) -> i32 {
         if self.goal_op() { return STATUS_WRONG_PHASE }
         let valid = amount.is_finite() and amount >= 0.0f32
+        if self.mob_call() == none {
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if not valid { return STATUS_BAD_ARGUMENT }
+            if let p_raw = self.player_of_entity(entity) {
+                let h = AbiHandle { raw: p_raw }
+                if let err(e) = self.local_player(h, true) { return e }
+                return self.queue_player(PlayerChange.Heal(p_raw, amount), 0, some(h))
+            }
+            if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+            let rw = self.region_world_of()
+            if rw == 0 { return STATUS_WRONG_PHASE }
+            return self.queue_entity_op(EntityOp.Heal(rw, entity.raw, amount), 0)
+        }
         return self.order(entity, MobOrder.Heal(amount), valid, STATUS_UNSUPPORTED)
     }
 
@@ -3804,6 +3919,19 @@ impl HostV1 for CoreHost {
         let valid = name != none and (duration == -1 or duration >= 1) and amplifier >= 0 and amplifier <= 255 and flags < 8
         let named = name ?? String()
         let extra = named.len()
+        if self.mob_call() == none {
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if not valid { return STATUS_BAD_ARGUMENT }
+            if let p_raw = self.player_of_entity(entity) {
+                let h = AbiHandle { raw: p_raw }
+                if let err(e) = self.local_player(h, true) { return e }
+                return self.queue_player(PlayerChange.AddEffect(p_raw, named, duration, amplifier, flags), extra, some(h))
+            }
+            if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+            let rw = self.region_world_of()
+            if rw == 0 { return STATUS_WRONG_PHASE }
+            return self.queue_entity_op(EntityOp.AddEffect(rw, entity.raw, named, duration, amplifier, flags), extra)
+        }
         return self.order(entity, MobOrder.Effect(named, duration, amplifier, flags), valid, STATUS_UNSUPPORTED, extra)
     }
 
@@ -3813,6 +3941,19 @@ impl HostV1 for CoreHost {
         let valid = name != none
         let named = name ?? String()
         let extra = named.len()
+        if self.mob_call() == none {
+            if not entity.is(HANDLE_ENTITY) { return STATUS_BAD_HANDLE }
+            if not valid { return STATUS_BAD_ARGUMENT }
+            if let p_raw = self.player_of_entity(entity) {
+                let h = AbiHandle { raw: p_raw }
+                if let err(e) = self.local_player(h, true) { return e }
+                return self.queue_player(PlayerChange.RemoveEffect(p_raw, named), extra, some(h))
+            }
+            if entity.generation() != MOB_HANDLE_GENERATION { return STATUS_STALE_HANDLE }
+            let rw = self.region_world_of()
+            if rw == 0 { return STATUS_WRONG_PHASE }
+            return self.queue_entity_op(EntityOp.RemoveEffect(rw, entity.raw, named), extra)
+        }
         return self.order(entity, MobOrder.RemoveEffect(named), valid, STATUS_UNSUPPORTED, extra)
     }
 
